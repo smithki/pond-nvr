@@ -52,10 +52,20 @@ times over (cameras added and taken off, one at a time and two quickly; all show
 another, one not on the stage arriving; the rail; the dock) and writes `live.txt`, timed as `transitions` is, while
 each moves and after. `timeline` does the Timeline's (playing, a seek's glide, zooming, a two-finger pan, another day,
 another camera, a kind of event hidden and shown) and writes `timeline.txt`; `timeline-loop` does only one of them over
-and over for 20 s (`POND_TIMELINE_LOOP=zoom` or `seek`), the one to run under `sample`. `quickadd`, `reflow`,
-`dockside` and `railresize` drive changes to Live to watch (recorded) rather than time. The demo's scenes follow the
-clock and its events fill the day as it goes, and the first launch after a build runs slower: compare builds run one
-after the other, neither the first.
+and over for 20 s (`POND_TIMELINE_LOOP=zoom` or `seek`), the one to run under `sample`. `tlponds` does the Timeline's
+Ponds (another Pond's lanes folded and opened; this Pond alone, every Pond, the other alone, each to each; changes made
+0.15 s into the one before; a folded Pond hidden and shown) and writes `tlponds.txt`: each change with when it was made
+(ms, on the clock a recording's frames are timed by) and the main thread's late answers in the 0.8 s after;
+`POND_TIMELINE_ZOOM` (`day`, `6h`, `hour`, `quarter`) chooses how much of the day shows. `tlstart` shows the day another
+Pond began recording and folds its lanes away, opens them, hides the Pond and shows it, for watching its heading's
+"Recording starts" go and come with its lanes (`tlstart.txt`: each change with when it was made). `tldays` changes the
+Timeline's day (back a day and forward, two days back, back twice in quick succession, to today; at an hour's zoom,
+paused and playing; from live and back to it) and writes `tldays.txt` as `tlponds` does, each change watched for two
+seconds. `evchips` does the Events page's chips (a camera's events alone and every camera's; other Ponds shown and not;
+what's new counted up and down, seen again as the grid shows it) and writes `evchips.txt`, leaving every event seen.
+`quickadd`, `reflow`, `dockside` and `railresize` drive changes to Live to watch (recorded) rather than time. The demo's
+scenes follow the clock and its events fill the day as it goes, and the first launch after a build runs slower: compare
+builds run one after the other, neither the first.
 
 **Watching and timing a move.** `scripts/motion-check.sh STEP` runs one of those steps and captures the demo's window
 about ten times a second while it moves (the window as it really draws, glass and all), with the pictures laid out on

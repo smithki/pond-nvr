@@ -910,9 +910,10 @@ struct EventsFilterBar: View, Equatable {
     var filters: some View {
         Group {
             switch layout {
-            case .named: row { kindChips(titled: true) } search: { searchField(fill: false) }
-            case .namedCompact: row { kindChips(titled: true) } search: { searchField(fill: false, compact: true) }
-            case .symbols: row { kindChips(titled: false) } search: { searchField(fill: false, compact: true) }
+            // (One row for the three with chips: the chips stay the chips they were as it goes from one to another,
+            // and what changes moves there.)
+            case .named, .namedCompact, .symbols:
+                row { kindChips(titled: layout != .symbols) } search: { searchField(fill: false, compact: layout != .named) }
             case .menu: row { kindsMenu } search: { searchField(fill: false, compact: true) }
             case .twoRows:
                 VStack(alignment: .leading, spacing: 8) {
@@ -926,12 +927,15 @@ struct EventsFilterBar: View, Equatable {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        // (From one layout to another on the chips' own clock: their names, the search field's width.)
+        .animation(FilterChip.roll, value: layout)
         .onGeometryChange(for: Double.self) { $0.size.width } action: { barWidth = $0 }
-        // The pieces' own widths, measured unseen.
+        // The pieces' own widths, measured unseen. (Each at once as it changes, its chips' places closing and opening
+        // when the ones shown do: not a width a frame, on the way.)
         .background(alignment: .topLeading) {
             ZStack(alignment: .topLeading) {
-                kindChips(titled: true).onGeometryChange(for: Double.self) { $0.size.width } action: { namedWidth = $0 }
-                kindChips(titled: false).onGeometryChange(for: Double.self) { $0.size.width } action: { symbolsWidth = $0 }
+                kindChips(titled: true, moves: false).onGeometryChange(for: Double.self) { $0.size.width } action: { namedWidth = $0 }
+                kindChips(titled: false, moves: false).onGeometryChange(for: Double.self) { $0.size.width } action: { symbolsWidth = $0 }
                 kindsMenu.onGeometryChange(for: Double.self) { $0.size.width } action: { menuWidth = $0 }
             }
             .fixedSize()
@@ -1044,100 +1048,67 @@ struct EventsFilterBar: View, Equatable {
         .animation(.snappy(duration: 0.2), value: model.eventsState.camera)
     }
 
-    /// The new ones alone, or all: a chip, always there (shown only while there were new ones, it came and went as
-    /// one came in on screen and was seen a moment later, and the bar jumped each time; now only its count rolls).
-    /// On, it keeps those new as it was turned on (seen as they're looked at, they'd go one by one otherwise).
-    @ViewBuilder
-    func newChip(titled: Bool) -> some View {
-        let on = model.eventsState.newOnly != nil
-        let count = newCount
-        Group {
-            Button {
-                withAnimation(.snappy(duration: 0.25)) { toggleNewOnly() }
-            } label: {
-                HStack(spacing: 6) {
-                    Circle().fill(on || count > 0 ? Color.accentColor : .secondary).frame(width: 7, height: 7)
-                    if titled { Text("New") }
-                    Text("\(count)").monospacedDigit().foregroundStyle(.secondary)
-                        .contentTransition(.numericText(value: Double(count)))
-                }
-                .font(.callout)
-                .padding(.horizontal, titled ? 10 : 8)
-                .padding(.vertical, 5)
-                .opacity(on ? 1 : 0.7)
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .glassEffect(on ? .regular.tint(Color.accentColor.opacity(0.25)).interactive() : .regular.interactive(), in: .capsule)
-            .help(on ? "Show every event" : "Show only the events you haven\u{2019}t seen")
-            // Every one seen, at once: beside the chip that counts them (always there, as it is; off with none new).
-            Button {
-                withAnimation(.snappy(duration: 0.25)) { model.seenEvents.sawAll() }
-            } label: {
-                if titled { Text("Mark All Seen") } else { Image(systemName: "checkmark.circle") }
-            }
-            .font(.callout)
-            .buttonStyle(.glass)
-            .buttonBorderShape(.capsule)
-            .disabled(model.seenEvents.count == 0)
-            .help("Count every event as seen")
-            // The quieted (like those dismissed): there while there are some (or they're shown), to look them over.
-            let quieted = model.eventsState.quietedOnly
-            if quieted || quietedCount > 0 {
-                Button {
-                    withAnimation(.snappy(duration: 0.25)) { model.eventsState.quietedOnly.toggle() }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "moon.zzz").foregroundStyle(quieted ? Color.accentColor : .secondary)
-                        if titled { Text("Quieted") }
-                        Text("\(quietedCount)").monospacedDigit().foregroundStyle(.secondary)
-                            .contentTransition(.numericText(value: Double(quietedCount)))
-                    }
-                    .font(.callout)
-                    .padding(.horizontal, titled ? 10 : 8)
-                    .padding(.vertical, 5)
-                    .opacity(quieted ? 1 : 0.7)
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .glassEffect(quieted ? .regular.tint(Color.accentColor.opacity(0.25)).interactive() : .regular.interactive(), in: .capsule)
-                .help(quieted ? "Show the events not quieted" : "Show the events quieted as probably nothing (like those you dismissed)")
-            }
-        }
-    }
-
     func toggleNewOnly() {
         model.eventsState.newOnly = model.eventsState.newOnly == nil ? newIDs : nil
     }
 
-    func kindChips(titled: Bool) -> some View {
-        HStack(spacing: titled ? 10 : 6) {
-        newChip(titled: titled)
-        ForEach(kinds) { kind in
+    /// The filters' chips (`FilterChipRow`: as the Timeline's are). The new ones alone, or all: a chip, always there
+    /// (shown only while there were new ones, it came and went as one came in on screen and was seen a moment later, and
+    /// the bar jumped each time; now only its count rolls). On, it keeps those new as it was turned on (seen as they're
+    /// looked at, they'd go one by one otherwise). Beside it, every one seen at once (always there, as it is; off with
+    /// none new). Then the quieted (like those dismissed): there while there are some (or they're shown), to look them
+    /// over. And each kind there are events of.
+    func kindChips(titled: Bool, moves: Bool = true) -> some View {
+        let newOn = model.eventsState.newOnly != nil, quieted = model.eventsState.quietedOnly
+        let new = FilterChip.Item(id: "new", mark: .dot, title: "New", titled: titled, count: newCount, on: newOn,
+                                  lit: newOn || newCount > 0, tint: .accentColor, off: 0.7,
+                                  help: newOn ? "Show every event" : "Show only the events you haven\u{2019}t seen")
+        var chips: [FilterChip.Item] = []
+        if quieted || quietedCount > 0 {
+            chips.append(FilterChip.Item(id: "quieted", mark: .symbol("moon.zzz"), title: "Quieted", titled: titled, count: quietedCount,
+                                         on: quieted, lit: quieted, tint: .accentColor, off: 0.7,
+                                         help: quieted ? "Show the events not quieted"
+                                             : "Show the events quieted as probably nothing (like those you dismissed)"))
+        }
+        chips += kinds.map { kind in
             let on = !model.eventsState.hidden.contains(kind)
-            Button {
-                withAnimation(.snappy(duration: 0.25)) {
-                    if on { model.eventsState.hidden.insert(kind) } else { model.eventsState.hidden.remove(kind) }
+            return FilterChip.Item(id: kind.id, mark: .symbol(kind.symbol), title: kind.title, count: counts[kind] ?? 0, on: on,
+                                   lit: on, tint: kind.color,
+                                   help: on ? "Hide \(kind.title.lowercased()) events" : "Show \(kind.title.lowercased()) events")
+        }
+        return FilterChipRow(lead: [new], chips: chips, spacing: titled ? 10 : 6, moves: moves) { id in
+            withAnimation(.snappy(duration: 0.25)) {
+                switch id {
+                case "new": toggleNewOnly()
+                case "quieted": model.eventsState.quietedOnly.toggle()
+                default:
+                    guard let kind = TimelineEvent.Kind(rawValue: id) else { return }
+                    if model.eventsState.hidden.contains(kind) { model.eventsState.hidden.remove(kind) } else { model.eventsState.hidden.insert(kind) }
                 }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: kind.symbol).foregroundStyle(on ? kind.color : .secondary)
-                    Text(kind.title)
-                    Text("\(counts[kind] ?? 0)").monospacedDigit().foregroundStyle(.secondary)
-                }
-                .font(.callout)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .opacity(on ? 1 : 0.55)
-                .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
-            .glassEffect(on ? .regular.tint(kind.color.opacity(0.25)).interactive() : .regular.interactive(), in: .capsule)
-            .help(on ? "Hide \(kind.title.lowercased()) events" : "Show \(kind.title.lowercased()) events")
+        } between: {
+            ChipButton {
+                withAnimation(.snappy(duration: 0.25)) { model.seenEvents.sawAll() }
+            } label: {
+                // (The room the system's glass button gave each. One's gone before the other comes: crossed over,
+                // the tick lay on the words.)
+                if titled {
+                    Text("Mark All Seen").padding(.horizontal, 14.75).padding(.vertical, 4.5)
+                        .transition(Self.swapped)
+                } else {
+                    Image(systemName: "checkmark.circle").padding(.horizontal, 12.5).padding(.vertical, 4.5)
+                        .transition(Self.swapped)
+                }
+            }
+            .font(.callout)
+            .disabled(model.seenEvents.count == 0)
+            .help("Count every event as seen")
         }
-        }
-        .fixedSize()
     }
+
+    /// One label for another in the same button: the one out first, quickly, then the other in.
+    static let swapped = AnyTransition.asymmetric(insertion: .opacity.animation(.easeIn(duration: 0.15).delay(0.08)),
+                                                  removal: .opacity.animation(.easeOut(duration: 0.08)))
 
     /// Every kind, on or off, in one menu: where there isn't room for their chips.
     var kindsMenu: some View {

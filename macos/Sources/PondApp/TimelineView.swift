@@ -28,13 +28,28 @@ struct TimelineView: View {
     /// Once the view has opened where the timeline is: until then nothing glides (the view would otherwise
     /// slide from wherever it was when last shown).
     @State private var settled = false
+    /// Where the lanes' parts have been told to go (`LaneMotions`: how much each shows as it goes, the room it has, how
+    /// far it's folded away, how much it shows as it comes; how many rows tall they all are; how many times they've
+    /// all faded out for another set, and come back), each moved in its own time (`placeRows`); once they've first
+    /// been put where they belong.
+    @State private var rowsGoing = LaneMotion()
+    @State private var rowsRoom = LaneMotion()
+    @State private var rowsTuck = LaneMotion()
+    @State private var rowsComing = LaneMotion()
+    @State private var rowsTall = LaneMotion()
+    @State private var rowsOut = LaneMotion()
+    @State private var rowsBack = LaneMotion()
+    @State private var rowsPlaced = false
+    @State private var rowsClock = LaneRowsClock()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// Without a choice, the lanes take what they need (every one showing, not scrolling), as long as the picture
     /// keeps this much of the height.
     static let pictureKeeps = 0.3
     static let linger = Duration.milliseconds(350)
     static let slide = Animation.snappy(duration: 0.22)
-    /// The lanes' panel easing to a new height (other Ponds shown, or one folded).
+    /// How long the lanes' panel takes to ease to its new height, its rows drawn by the `Canvas` (a Pond's lanes
+    /// folded away or opened, other Ponds chosen).
     static let resize = 0.35
 
     /// The coordinate space the lanes report their marks in, and the callout is placed in.
@@ -48,12 +63,13 @@ struct TimelineView: View {
         }
     }
 
-    /// The lanes panel's height: what the user chose, or what the lanes need (the picture keeping its share);
-    /// never less than two lanes, nor more than all of them.
-    func lanesHeight(cameras n: Int, total: Double) -> Double {
-        let full = TimelineLanes.fullHeight(cameras: n)
-        let chosen = lanesShare >= 0 ? lanesShare * total : min(full, (1 - Self.pictureKeeps) * total)
-        return min(full, max(TimelineLanes.minimumHeight(cameras: n), chosen))
+    /// The lanes panel's height for `rows` of them (a part of one, while rows come or go): what the user chose (`share`
+    /// of the view's height; below zero, nothing chosen), or what the lanes need (the picture keeping its share); never
+    /// less than two lanes, nor more than all of them.
+    static func lanesHeight(rows: Double, share: Double, total: Double) -> Double {
+        let full = TimelineLanes.fullHeight(rows: rows)
+        let chosen = share >= 0 ? share * total : min(full, (1 - pictureKeeps) * total)
+        return min(full, max(TimelineLanes.minimumHeight(rows: rows), chosen))
     }
 
     /// The video: the recording (boxed), live, or another Pond's event's clip; what's going on over it.
@@ -117,36 +133,42 @@ struct TimelineView: View {
         return "\(camera.name) \u{00B7} \(pond)"
     }
 
-    /// The kinds' filters, and the lanes (the ruler, a lane a camera, other Ponds' under their headings).
-    func lanesSection(_ cameras: [Config.Camera], height: Double) -> some View {
+    /// The kinds' filters, and the lanes (the ruler, a lane a camera, other Ponds' under their headings): the rows
+    /// `listed` (of every Pond's `rows`), in a panel `height` tall once they're in their places (of the view's `total`).
+    func lanesSection(listed: [Config.Camera], folded: Set<String>, rows: LaneRows, height: Double, total: Double) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if !timeline.dayEvents.isEmpty {
-                EventFilters(timeline: timeline)
+                EventFilters(timeline: timeline, rows: rowsClock)
                     .transition(.opacity)
             }
             let visible = timeline.visible
-            // (Folded only under the headings, with several Ponds shown: one shown alone has no heading to open it.)
-            let laneList = lanes(cameras), folded = model.shownPonds == .all ? foldedPonds : []
             // (Its scroll bar only when the rows won't fit once the panel's its new height: not while it grows to them.)
-            let fits = TimelineLanes.fullHeight(cameras: TimelineLanes.shownRows(laneList, folded: folded)) <= height + 0.5
-            TimelineLanes(timeline: timeline, cameras: laneList, folded: folded, fold: { fold($0) }, scrolls: !fits,
+            let fits = TimelineLanes.fullHeight(rows: Double(TimelineLanes.shownRows(listed, folded: folded))) <= height + 0.5
+            let share = lanesShare
+            TimelineLanes(timeline: timeline, cameras: listed, folded: folded, laneRows: rows, rowsClock: rowsClock,
+                          panelHeight: { Self.lanesHeight(rows: $0, share: share, total: total) }, fold: { fold($0) }, scrolls: !fits,
                           start: visible.lowerBound.timeIntervalSinceReferenceDate,
                           length: visible.upperBound.timeIntervalSince(visible.lowerBound),
                           playhead: timeline.playhead?.timeIntervalSinceReferenceDate ?? .nan,
                           hovered: $hovered, highlighted: shown.flatMap { $0.group.isEmpty ? $0.event.id : nil },
-                          highlightedGroup: Set(shown?.group.map(\.id) ?? []),
+                          highlightedGroup: Set(shown?.group.map(\.id) ?? []), highlightedCamera: shown?.event.camera,
                           reorder: { reorder($0, onto: $1) })
-                // A jump out of view (another day, live from long ago) cross-fades: the lanes are drawn
+                // A jump out of view (live from long ago, an event far off) cross-fades: the lanes are drawn
                 // afresh at the new place as the old ones fade.
                 .id(timeline.jumps)
                 .transition(.opacity)
+                // Another day (`TimelineModel.changingDay`): the surfaces fade out as they are, stay out till the
+                // day's there, and fade in at it (`LanesSurfaceView.fade`: told to here, in their own time). Nothing
+                // glides there meanwhile. (The `Canvas` goes with the model, at once.)
+                .animation(settled && TimelineLanes.surface ? .default : nil, value: timeline.changingDay)
                 // Following the playhead (a click, a drag, playing, a zoom), the view glides there; panned by
                 // hand (the ruler, two fingers), it follows the hand at once. Not while the view opens: it
                 // shows where it is at once instead of gliding from wherever it was last.
-                .animation(settled && timeline.panStart == nil ? .snappy(duration: 0.35) : nil, value: visible)
-                .animation(settled ? .snappy(duration: 0.35) : nil, value: timeline.playhead)
+                .animation(settled && timeline.panStart == nil && !timeline.changingDay ? .snappy(duration: 0.35) : nil, value: visible)
+                .animation(settled && !timeline.changingDay ? .snappy(duration: 0.35) : nil, value: timeline.playhead)
                 .animation(settled ? .easeInOut(duration: 0.25) : nil, value: timeline.jumps)
-                .frame(height: height)
+                // As tall as its rows need at each moment, as they come and go.
+                .modifier(LanesPanelHeight { Self.lanesHeight(rows: $0, share: share, total: total) })
                 // Panned away from the playhead: a way back to it, on the side it's on.
                 .overlay(alignment: playheadBefore(visible) == true ? .leading : .trailing) {
                     if let before = playheadBefore(visible), let playhead = timeline.playhead {
@@ -180,9 +202,15 @@ struct TimelineView: View {
     }
 
     func content(cameras: [Config.Camera], height total: Double) -> some View {
+        // (Folded only under the headings, with several Ponds shown: one shown alone has no heading to open it.)
+        let listed = lanes(cameras), folded = model.shownPonds == .all ? foldedPonds : []
+        // Every Pond's rows, in the parts that come and go as one, and where those are now: on their way, or (not yet
+        // put anywhere, the view just made) where they're wanted.
+        let rows = LaneRows(ponds: model.allCameraGroups, shown: model.shownPonds, folded: foldedPonds)
+        let wanted = rows.wanted
+        let moving = rowsPlaced ? rowsTold : LaneMotions(wanted)
         // As tall as the rows showing (a folded Pond's lanes take none): folding one gives its room to the picture.
-        let rows = TimelineLanes.shownRows(lanes(cameras), folded: model.shownPonds == .all ? foldedPonds : [])
-        let lanes = lanesHeight(cameras: rows, total: total)
+        let lanes = Self.lanesHeight(rows: Double(TimelineLanes.shownRows(listed, folded: folded)), share: lanesShare, total: total)
         return VStack(spacing: 8) {
             picture(cameras)
 
@@ -200,14 +228,25 @@ struct TimelineView: View {
                 // Above what's below it: the filters' row, fading in or out as the layout moves, passes under it.
                 .zIndex(1)
 
-            lanesSection(cameras, height: lanes)
+            lanesSection(listed: listed, folded: folded, rows: rows, height: lanes, total: total)
         }
         // The filters' row coming or going takes its room from the video: the picture's edge and the controls
         // under it move together, smoothly, and the row fades in (or out) in the room made.
         .animation(settled ? EventFilters.animation : nil, value: timeline.dayEvents.isEmpty)
-        // (Gently, as a Pond folds or opens, or other Ponds are shown: the lanes themselves at once, the room they take
-        // easing. The kinds' chips wait for it to settle before changing: see EventFilters.)
-        .animation(settled ? .smooth(duration: Self.resize) : nil, value: rows)
+        // Where the lanes' parts are, given to all of them, to their rows' height and to the panel's from here: each of
+        // them moved once, so everything reads the same at each moment.
+        .modifier(LaneMotionSource(clock: .going, motion: moving.going, moved: rowsClock))
+        .modifier(LaneMotionSource(clock: .room, motion: moving.room, moved: rowsClock))
+        .modifier(LaneMotionSource(clock: .tuck, motion: moving.tuck, moved: rowsClock))
+        .modifier(LaneMotionSource(clock: .coming, motion: moving.coming, moved: rowsClock))
+        .modifier(LaneMotionSource(clock: .tall, motion: moving.tall, moved: rowsClock))
+        .modifier(LaneMotionSource(clock: .out, motion: moving.out, moved: rowsClock))
+        .modifier(LaneMotionSource(clock: .back, motion: moving.back, moved: rowsClock))
+        // A Pond's lanes folded away or opened, or other Ponds chosen: the parts move, go and come in their turns.
+        // Only those: rows that come or go by themselves (a camera added, a Pond heard from) are put in place at once.
+        .onChange(of: RowsWanted(asked: RowsAsked(shown: model.shownPonds, folded: foldedPonds), parts: wanted), initial: true) { was, now in
+            placeRows(now.parts, asked: rowsPlaced && was.asked != now.asked)
+        }
         .padding(16)
         .coordinateSpace(.named(Self.space))
         .overlay(alignment: .topLeading) { callout }
@@ -293,21 +332,90 @@ struct TimelineView: View {
     @AppStorage("timelineFoldedPonds", store: AppDefaults.store) private var foldedText = ""
     var foldedPonds: Set<String> { Set(foldedText.split(separator: ",").map(String.init)) }
 
+    /// A Pond's lanes folded away, or opened again (`placeRows`: they go up into its heading, and come down out of it).
     func fold(_ pond: String) {
         var set = foldedPonds
         if set.contains(pond) { set.remove(pond) } else { set.insert(pond) }
-        // (At once: lanes shrinking or growing didn't animate well.)
         foldedText = set.sorted().joined(separator: ",")
     }
 
+    /// What someone asked of the lanes' rows: which Ponds to show, which to fold.
+    struct RowsAsked: Equatable {
+        var shown: ShownPonds
+        var folded: Set<String>
+    }
+
+    /// That, and what's wanted of the parts (which changes by itself too: a Pond heard from, a camera added).
+    struct RowsWanted: Equatable {
+        var asked: RowsAsked
+        var parts: LaneRows.Wanted
+    }
+
+    /// Where the lanes' parts have been told to go, so far.
+    var rowsTold: LaneMotions {
+        var told = LaneMotions()
+        (told.going, told.room, told.tuck, told.coming) = (rowsGoing, rowsRoom, rowsTuck, rowsComing)
+        (told.tall, told.out, told.back) = (rowsTall, rowsOut, rowsBack)
+        return told
+    }
+
+    /// One of their motions told where it's to go (by the animation it's told in).
+    func tellRows(_ clock: LaneMotions.Clock, _ motion: LaneMotion) {
+        switch clock {
+        case .going: rowsGoing = motion
+        case .room: rowsRoom = motion
+        case .tuck: rowsTuck = motion
+        case .coming: rowsComing = motion
+        case .tall: rowsTall = motion
+        case .out: rowsOut = motion
+        case .back: rowsBack = motion
+        }
+    }
+
+    /// The lanes' parts put where they're `wanted`. At once; or, someone having asked for it (and the view open, and
+    /// motion not to be reduced), by a move's steps, each told in its turn (`LaneMoves`).
+    func placeRows(_ wanted: LaneRows.Wanted, asked: Bool) {
+        defer { rowsPlaced = true }
+        var still = Transaction()
+        still.disablesAnimations = true
+        guard asked, settled, !reduceMotion else {
+            rowsClock.leave()
+            rowsClock.resizes(after: 0)
+            withTransaction(still) {
+                (rowsGoing, rowsRoom, rowsTuck, rowsComing, rowsTall) = (wanted.shows, wanted.rooms, wanted.tucks, wanted.shows, wanted.tall)
+                rowsBack = rowsOut
+            }
+            return
+        }
+        guard TimelineLanes.surface else {
+            // (With the `Canvas`, its lanes drawn at once: only the room they take eases, as it did.)
+            (rowsGoing, rowsRoom, rowsTuck, rowsComing) = (wanted.shows, wanted.rooms, wanted.tucks, wanted.shows)
+            if rowsTall != wanted.tall { rowsClock.resizes(after: Self.resize) }
+            withAnimation(.smooth(duration: Self.resize)) { rowsTall = wanted.tall }
+            return
+        }
+        let steps = LaneMoves.steps(to: wanted, told: rowsTold, drawn: rowsClock.drawn)
+        if let resize = steps.last(where: { $0.clock == .tall }) { rowsClock.resizes(after: resize.after + LaneMoves.still) }
+        rowsClock.take(steps.map { step in
+            (step.after, {
+                switch step.pace {
+                case .atOnce: withTransaction(still) { tellRows(step.clock, step.to) }
+                case .fadeOut: withAnimation(.easeOut(duration: LaneMoves.fadeOut)) { tellRows(step.clock, step.to) }
+                case .fadeIn: withAnimation(.easeIn(duration: LaneMoves.fadeIn)) { tellRows(step.clock, step.to) }
+                case .spring: withAnimation(LaneMoves.spring) { tellRows(step.clock, step.to) }
+                }
+            })
+        })
+    }
+
     /// The lanes: this Mac's cameras, then (with this Mac's shown too) a heading for each other Pond, its cameras
-    /// under it (folded away, their lanes are drawn at no height).
+    /// under it (folded away, their lanes have no room).
     func lanes(_ cameras: [Config.Camera]) -> [Config.Camera] {
         guard model.shownPonds == .all, !model.remotePonds.isEmpty else { return cameras }
         var out: [Config.Camera] = []
         for group in model.cameraGroups {
             if let pond = group.pond {
-                // (A folded Pond's cameras stay listed: their lanes shrink to nothing as it folds, and grow back.)
+                // (A folded Pond's cameras stay listed: their lanes are drawn all the same, ready to open.)
                 out.append(Config.Camera(id: TimelineLanes.headingPrefix + pond, name: group.name, main: "", sub: "", username: ""))
             }
             let ids = Set(group.cameras.map(\.id))
@@ -382,13 +490,15 @@ struct TimelineView: View {
     /// Shows the event at the jump's time (or just that moment), playing.
     func go(to jump: TimelineJump) async {
         model.timelineJump = nil
-        await timeline.show(day: jump.time)
-        if let event = timeline.events.first(where: { $0.camera == jump.camera && $0.start == jump.time }) {
-            await timeline.play(event)
-        } else {
-            await timeline.select(camera: jump.camera)
-            await timeline.seek(to: jump.time.addingTimeInterval(-TimelineModel.preRoll))
-            timeline.play()
+        // (The view's only now opening: nothing fades.)
+        await timeline.show(day: jump.time, fades: false) {
+            if let event = timeline.events.first(where: { $0.camera == jump.camera && $0.start == jump.time }) {
+                await timeline.play(event)
+            } else {
+                await timeline.select(camera: jump.camera)
+                await timeline.seek(to: jump.time.addingTimeInterval(-TimelineModel.preRoll))
+                timeline.play()
+            }
         }
     }
 
@@ -760,14 +870,19 @@ struct TimelineLanes: View, @MainActor Animatable {
     let cameras: [Config.Camera]
     /// Other Ponds folded away, and folding one or opening it again.
     var folded: Set<String> = []
+    /// Every Pond's rows, in the parts that come and go as one (`LaneRows`), and when those last moved; the panel's
+    /// height for so many rows.
+    var laneRows = LaneRows()
+    var rowsClock: LaneRowsClock?
+    var panelHeight: (_ rows: Double) -> Double = { TimelineLanes.fullHeight(rows: $0) }
     var fold: (String) -> Void = { _ in }
     /// The rows are more than the panel holds (at rest): a scroll bar.
     var scrolls = true
 
-    static let headingPrefix = "pond:"
+    nonisolated static let headingPrefix = "pond:"
 
     /// The Pond a heading lane is for; nil for a camera's.
-    static func heading(_ id: String) -> String? { id.hasPrefix(headingPrefix) ? String(id.dropFirst(headingPrefix.count)) : nil }
+    nonisolated static func heading(_ id: String) -> String? { id.hasPrefix(headingPrefix) ? String(id.dropFirst(headingPrefix.count)) : nil }
     /// The part of the timeline shown (seconds since the reference date, and its length), animated: a click
     /// or a drag moves the view smoothly to the new playhead instead of jumping.
     var start: Double
@@ -808,6 +923,8 @@ struct TimelineLanes: View, @MainActor Animatable {
     let highlighted: String?
     /// The events of a hovered chip of several (outlined whole).
     var highlightedGroup: Set<String> = []
+    /// The camera whose lane they're in (only its part of the lanes is drawn again for the outline).
+    var highlightedCamera: String?
     @State private var dragging: Date?
     /// Advanced every second while the timeline shows today, so what is being recorded (drawn up to the
     /// present) keeps growing when nothing else changes.
@@ -837,14 +954,14 @@ struct TimelineLanes: View, @MainActor Animatable {
     /// whatever's shown: never so thin that marks are hard to read or hit. With many, the lanes scroll instead.
     static func laneHeight(cameras n: Int) -> Double { 32 }
 
-    /// The panel's height with every lane showing.
-    static func fullHeight(cameras n: Int) -> Double {
-        rulerHeight + laneHeight(cameras: n) * Double(max(n, 1)) + 2 * padding
+    /// The panel's height with every lane showing: `rows` of them (a part of one, while rows come or go).
+    static func fullHeight(rows: Double) -> Double {
+        rulerHeight + laneHeight(cameras: Int(rows.rounded(.up))) * max(rows, 1) + 2 * padding
     }
 
     /// The least height worth showing: the ruler and two lanes.
-    static func minimumHeight(cameras n: Int) -> Double {
-        rulerHeight + laneHeight(cameras: n) * Double(min(max(n, 1), 2)) + 2 * padding
+    static func minimumHeight(rows: Double) -> Double {
+        rulerHeight + laneHeight(cameras: Int(rows.rounded(.up))) * min(max(rows, 1), 2) + 2 * padding
     }
 
     var laneHeight: Double {
@@ -862,7 +979,34 @@ struct TimelineLanes: View, @MainActor Animatable {
         var heights: [Double]?
         var tops: [Double]?
     }
-    private let rows = Rows()
+    private var rows = Rows()
+
+    /// Every row at its full height, a folded Pond's lanes too, and only these of them drawn: as a surface draws its
+    /// part of the lanes (`LaneRows.Block`: a folded Pond's lanes are drawn all the same, ready to open, and shown as
+    /// far as they're open).
+    private(set) var spread = false
+    private(set) var only: Range<Int>?
+    /// How much of another Pond's "Recording starts" shows in its heading, on the heading's own surface: as much as its
+    /// lanes do at that moment (`HeadingSurface`), so it goes into the heading with them, and comes out with them.
+    private(set) var marked: Double?
+
+    func marked(_ amount: Double) -> TimelineLanes {
+        var copy = self
+        copy.marked = amount
+        return copy
+    }
+
+    /// How much of a Pond's "Recording starts" shows: as it's `marked`; or, not said, all of it unless it's folded.
+    func mark(_ pond: String) -> Double { marked ?? (folded.contains(pond) ? 0 : 1) }
+
+    func spreadOut(only rows: Range<Int>) -> TimelineLanes {
+        var copy = self
+        copy.spread = true
+        copy.only = rows
+        copy.rows = Rows()
+        return copy
+    }
+
 
     /// The rows showing: headings and cameras, less a folded Pond's cameras.
     static func shownRows(_ cameras: [Config.Camera], folded: Set<String>) -> Int {
@@ -906,28 +1050,48 @@ struct TimelineLanes: View, @MainActor Animatable {
             }
             .frame(height: Self.rulerHeight)
 
+            // (Worked out again when the recordings have been read: the surfaces draw what's changed.)
+            let _ = timeline.loaded
             ScrollViewReader { proxy in
                 ScrollView(.vertical) {
-                    HStack(alignment: .top, spacing: 0) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(cameras) { camera in
-                                // A folded Pond's names take no room, as its lanes don't.
-                                let pond = Self.heading(camera.id) == nil ? ControlSocket.RemotePond.split(camera.id)?.pond : nil
-                                let shut = pond.map { folded.contains($0) } ?? false
-                                label(camera).id(camera.id)
-                                    .frame(height: shut ? 0 : laneHeight, alignment: .top)
-                                    .opacity(shut ? 0 : 1)
-                                    .clipped()
+                    ZStack(alignment: .topLeading) {
+                        // The parts that come and go as one (a Pond's heading, its cameras' lanes), each a row of its
+                        // own: its names, and its lanes beside them, placed and faded together, so a name never parts
+                        // from its lane. (Every Pond's: those not shown have no room, and are there to come back.)
+                        ForEach(laneRows.blocks) { block in
+                            HStack(alignment: .top, spacing: 0) {
+                                VStack(alignment: .leading, spacing: 0) {
+                                    ForEach(block.rows) { camera in label(camera).id(camera.id) }
+                                }
+                                .frame(width: Self.labelWidth, alignment: .leading)
+                                if Self.surface {
+                                    Group {
+                                        if block.heading {
+                                            HeadingSurface(lanes: self, block: block, clock: rowsClock)
+                                        } else {
+                                            LanesSurface(lanes: self, part: .lanes, block: block, clock: rowsClock)
+                                        }
+                                    }
+                                    .frame(height: laneHeight * Double(block.rows.count))
+                                }
                             }
+                            .modifier(LaneBlockPlace(rows: laneRows, block: block, lane: laneHeight, moves: Self.surface))
+                            // (Faded by its place alone: not faded in again as it's made.)
+                            .transition(.identity)
                         }
-                        .frame(width: Self.labelWidth)
-
+                    }
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .modifier(LaneRowsHeight(rows: laneRows, lane: laneHeight, moves: Self.surface, panel: panelHeight))
+                    // Over them all, from the ruler down (the rows, and any room above them while one set takes
+                    // another's place: the line never parts from its knob on the ruler): the playhead's line, and the
+                    // pointer's doings (hover, scrubbing). (The `Canvas` draws the lanes here, whole.)
+                    .overlay(alignment: .topLeading) {
                         GeometryReader { geo in
                             // Zoomed in (1 h, 15 m), what is being recorded grows with the clock frame by frame
                             // rather than a step a second; and newly loaded minutes fill in smoothly at any zoom.
                             Group {
                                 if Self.surface {
-                                    LanesSurface(lanes: self, part: .lanes)
+                                    LanesSurface(lanes: self, part: .head)
                                 } else {
                                     SwiftUI.TimelineView(.animation(minimumInterval: 1 / 30, paused: !animating)) { frame in
                                         Canvas { context, size in
@@ -976,8 +1140,9 @@ struct TimelineLanes: View, @MainActor Animatable {
                                 .gesture(scrub(width: geo.size.width, visible: visible, inLanes: true))
                         }
                         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { lanesWidth = $0 }
+                        .padding(.leading, Self.labelWidth)
+                        .modifier(LaneRowsHeight(rows: laneRows, lane: laneHeight, moves: Self.surface, panel: panelHeight, over: true))
                     }
-                    .frame(height: restingHeight)
                     // A gap between the lanes and their scroller, when there's one (the ruler above follows the lanes'
                     // width).
                     .padding(.trailing, scrolls ? 6 : 0)
@@ -1019,6 +1184,61 @@ struct TimelineLanes: View, @MainActor Animatable {
     /// Zoomed in far enough on today that a second's growth shows: drawn every frame.
     var smoothNow: Bool { timeline.isToday && [.hour, .quarter].contains(timeline.zoom) }
     var animating: Bool { smoothNow || !kindFades.isEmpty || !timeline.awaitingOtherPonds.isEmpty }
+
+    /// Whether these rows' drawing moves with the clock now (as `animating`: of other Ponds' lanes waiting, only theirs).
+    func animating(_ rows: [Config.Camera]) -> Bool {
+        smoothNow || !kindFades.isEmpty || rows.contains { timeline.awaitingOtherPonds.contains($0.id) }
+    }
+
+    /// What a row's drawing shows of the model, less what moves with the clock (its recording's growing end, a stretch
+    /// going on now, a kind fading): its surface draws it again when this changes.
+    struct RowShows: Equatable {
+        var selected = false
+        var waiting = false
+        /// Its recordings: how many stretches, from when, and to when (unless it's recording now: that end grows).
+        var recordings = 0
+        var recordedFrom: Date?
+        var recordedTo: Date?
+        var recordingNow = false
+        /// When it began recording (a Pond's heading: when its cameras did).
+        var began: Date?
+        var events = 0
+        var eventsFrom: Date?
+        var eventsTo: Date?
+        var privateStretches = 0
+        var privateSince: Date?
+        var gaps = 0
+        var gapNow = false
+        /// A Pond's heading: how much of its "Recording starts" shows (as much as its lanes do).
+        var mark = 1.0
+    }
+
+    func shows(_ row: Config.Camera) -> RowShows {
+        var shows = RowShows()
+        if let pond = Self.heading(row.id) {
+            shows.began = cameras.compactMap { ControlSocket.RemotePond.split($0.id)?.pond == pond ? timeline.cameraStarts[$0.id] : nil }.min()
+            shows.mark = mark(pond)
+            return shows
+        }
+        shows.selected = row.id == timeline.camera
+        shows.waiting = timeline.awaitingOtherPonds.contains(row.id)
+        let recordings = timeline.coverage[row.id] ?? []
+        shows.recordings = recordings.count
+        shows.recordingNow = timeline.live[row.id] != nil
+        shows.recordedFrom = recordings.first?.lowerBound
+        shows.recordedTo = shows.recordingNow ? nil : recordings.last?.upperBound
+        shows.began = timeline.cameraStarts[row.id]
+        let events = timeline.index[row.id]?.events ?? []
+        shows.events = events.count
+        shows.eventsFrom = events.first?.start
+        shows.eventsTo = events.last?.start
+        shows.privateStretches = timeline.privateSpans[row.id]?.count ?? 0
+        shows.privateSince = timeline.privateNow[row.id]
+        let gaps = timeline.gaps[row.id] ?? []
+        shows.gaps = gaps.count
+        shows.gapNow = gaps.last?.ongoing ?? false
+        return shows
+    }
 
     /// A kind's marks fading from one opacity to another.
     struct KindFade {
@@ -1068,19 +1288,15 @@ struct TimelineLanes: View, @MainActor Animatable {
     func label(_ camera: Config.Camera) -> some View {
         if let pond = Self.heading(camera.id) {
             let isFolded = folded.contains(pond)
+            let waiting = timeline.awaitingOtherPonds.contains { ControlSocket.RemotePond.split($0)?.pond == pond }
             Button { fold(pond) } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(.secondary)
-                        .rotationEffect(.degrees(isFolded ? 0 : 90))
-                        .animation(.snappy(duration: 0.2), value: isFolded)
-                    Image(systemName: "house.fill").font(.caption).foregroundStyle(.secondary)
-                    Text(camera.name).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.middle)
-                    if timeline.awaitingOtherPonds.contains(where: { ControlSocket.RemotePond.split($0)?.pond == pond }) {
-                        ProgressView().controlSize(.mini)
-                        Text("Loading\u{2026}").font(.caption).foregroundStyle(.secondary)
-                    }
+                // The Pond's name whole; that it's yet to be heard from, beside it as far as there's room: a spinner and
+                // the word, the spinner alone, or neither (its lanes say so too). The word squeezed in, the name was cut
+                // short and the word broken over two lines.
+                ViewThatFits(in: .horizontal) {
+                    headingWords(camera.name, folded: isFolded, waiting: waiting ? AwaitingMark(worded: true) : nil)
+                    headingWords(camera.name, folded: isFolded, waiting: waiting ? AwaitingMark() : nil)
+                    headingWords(camera.name, folded: isFolded, waiting: nil)
                 }
                 .padding(.trailing, 8)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -1091,6 +1307,20 @@ struct TimelineLanes: View, @MainActor Animatable {
             .help(isFolded ? "Show \(camera.name)\u{2019}s cameras" : "Fold \(camera.name)\u{2019}s cameras away")
         } else {
             cameraLabel(camera)
+        }
+    }
+
+    /// A Pond's heading: the chevron that folds its lanes away, its mark and its name.
+    func headingWords(_ name: String, folded: Bool, waiting: AwaitingMark?) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: "chevron.right")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(.secondary)
+                .rotationEffect(.degrees(folded ? 0 : 90))
+                .animation(.snappy(duration: 0.2), value: folded)
+            Image(systemName: "house.fill").font(.caption).foregroundStyle(.secondary)
+            Text(name).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.middle)
+            if let waiting { waiting }
         }
     }
 
@@ -1108,7 +1338,7 @@ struct TimelineLanes: View, @MainActor Animatable {
                     .foregroundStyle(selected ? AnyShapeStyle(.primary) : hovered ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                if waiting { ProgressView().controlSize(.mini) }
+                if waiting { AwaitingMark() }
             }
             .padding(.horizontal, 8)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -1273,7 +1503,7 @@ struct TimelineLanes: View, @MainActor Animatable {
 
     /// A row's height: a camera's lane (its Pond's openness of it), or a Pond's heading.
     func rowHeight(_ camera: Config.Camera, at t: Date) -> Double {
-        guard Self.heading(camera.id) == nil, let pond = ControlSocket.RemotePond.split(camera.id)?.pond else { return laneHeight }
+        guard !spread, Self.heading(camera.id) == nil, let pond = ControlSocket.RemotePond.split(camera.id)?.pond else { return laneHeight }
         return laneHeight * openness(pond, at: t)
     }
 
@@ -1309,7 +1539,7 @@ struct TimelineLanes: View, @MainActor Animatable {
 
     /// The lanes by Pond (this Mac's, then each other's with its heading), each with where its rows are and when its
     /// cameras began recording (the earliest of them).
-    func startSections(at t: Date) -> [(start: Date?, heading: ClosedRange<Double>?, rows: ClosedRange<Double>)] {
+    func startSections(at t: Date) -> [(pond: String, start: Date?, heading: ClosedRange<Double>?, rows: ClosedRange<Double>)] {
         var out: [(key: String, start: Date?, heading: ClosedRange<Double>?, top: Double, bottom: Double)] = []
         var top = 0.0
         for camera in cameras {
@@ -1329,19 +1559,11 @@ struct TimelineLanes: View, @MainActor Animatable {
             }
             top += h
         }
-        return out.map { ($0.start, $0.heading, $0.top ... max($0.top, $0.bottom)) }
+        return out.map { ($0.key, $0.start, $0.heading, $0.top ... max($0.top, $0.bottom)) }
     }
 
     /// Where the first section's cameras began recording: the ruler's mark, over them.
     var rulerStart: Date? { startSections(at: Date()).first?.start ?? timeline.firstRecording }
-
-    /// The rows' height, as they'll be (folded Ponds' lanes taking none).
-    var restingHeight: Double {
-        cameras.reduce(0) { total, camera in
-            let pond = Self.heading(camera.id) == nil ? ControlSocket.RemotePond.split(camera.id)?.pond : nil
-            return total + (pond.map { folded.contains($0) } == true ? 0 : laneHeight)
-        }
-    }
 
     /// A hovered mark's outline: just outside it, but kept inside the lanes (a mark at their edge, or running past
     /// it, had its outline cut off there), the whole of its line in view.
@@ -1429,17 +1651,39 @@ struct TimelineLanes: View, @MainActor Animatable {
         }
     }
 
-    /// Each midnight in view, where one day becomes the next.
+    /// Each midnight in view, where one day becomes the next. (One at the view's very start too, a whole day in view:
+    /// the surface's wide drawing, begun before the view, has it there, so the view's stretch drawn alone must, or the
+    /// day's name went from the ruler's start each time it was drawn so, and came back.)
     func midnights(in visible: ClosedRange<Date>) -> [Date] {
         let calendar = Calendar.current
         var out: [Date] = []
         var d = calendar.startOfDay(for: visible.lowerBound)
         while d <= visible.upperBound {
-            if d > visible.lowerBound { out.append(d) }
+            if d >= visible.lowerBound { out.append(d) }
             guard let next = calendar.date(byAdding: .day, value: 1, to: d) else { break }
             d = next
         }
         return out
+    }
+
+    static var midnightLine: some ShapeStyle { .primary.opacity(0.45) }
+
+    /// A midnight's line, down the ruler under its day's name (`from` there) or through the lanes (`to: 0`, all of
+    /// them). Not at the view's very start, where the day's name still is: half of it showed there, a sliver down the
+    /// lanes' edge. (On the surface, whose drawing begins before the view, it's a layer of its own, there once it's
+    /// inside the view: `EdgeLabel`.)
+    func drawMidnightLine(_ context: GraphicsContext, _ midnight: Date, at px: Double, from top: Double, to bottom: Double,
+                          visible: ClosedRange<Date>) {
+        if let edgeLabels {
+            let whole = top == 0
+            edgeLabels.list.append(EdgeLabel(text: Text(verbatim: ""), plate: false, box: CGSize(width: 1.5, height: whole ? 0 : bottom - top),
+                                             y: (top + bottom) / 2, rule: .within(midnight), line: true))
+        } else if midnight > visible.lowerBound {
+            var line = Path()
+            line.move(to: CGPoint(x: px, y: top))
+            line.addLine(to: CGPoint(x: px, y: bottom))
+            context.stroke(line, with: .style(Self.midnightLine), lineWidth: 1.5)
+        }
     }
 
     /// Where the ruler's marks go: each midnight's capsule, and the "Recording starts" label.
@@ -1470,10 +1714,7 @@ struct TimelineLanes: View, @MainActor Animatable {
             let pill = CGRect(x: px - 1, y: 0, width: box.width + 12, height: box.height + 4)
             context.fill(Path(roundedRect: pill, cornerRadius: pill.height / 2), with: .style(.quaternary))
             context.draw(label, at: CGPoint(x: pill.midX, y: pill.midY))
-            var line = Path()
-            line.move(to: CGPoint(x: px, y: pill.maxY))
-            line.addLine(to: CGPoint(x: px, y: size.height))
-            context.stroke(line, with: .style(.primary.opacity(0.45)), lineWidth: 1.5)
+            drawMidnightLine(context, midnight, at: px, from: pill.maxY, to: size.height, visible: visible)
         }
         if let first = rulerStart, visible.contains(first) {
             let px = x(first, width: size.width, visible: visible)
@@ -1494,7 +1735,7 @@ struct TimelineLanes: View, @MainActor Animatable {
 
     /// Where "Recording starts" goes: just before its line, or just after it where there's no room before
     /// (never across it, as pushing it in from the edge did).
-    static func startLabelX(line px: Double, width: Double) -> Double {
+    nonisolated static func startLabelX(line px: Double, width: Double) -> Double {
         let before = px - width / 2 - 4
         return before - width / 2 >= 2 ? before : px + width / 2 + 4
     }
@@ -1641,7 +1882,7 @@ struct TimelineLanes: View, @MainActor Animatable {
     }
 
     /// An edge on whole pixels (a Retina display's: half points), so stretches that meet do so cleanly.
-    static func snap(_ x: Double) -> Double { (x * 2).rounded() / 2 }
+    nonisolated static func snap(_ x: Double) -> Double { (x * 2).rounded() / 2 }
 
     /// Zoomed in far enough for what's over a long bar to be its own chip.
     /// (By the view's length, not the stretch drawn: the surface draws more than the view, and at 1 h they'd be grouped as
@@ -1732,9 +1973,20 @@ struct TimelineLanes: View, @MainActor Animatable {
         }
         // With events, recording is the background they sit on, so it is drawn quieter.
         let withEvents = !timeline.events.isEmpty
+        // A stretch's words ("Private", "Not recorded" with why's symbol), made and measured once a drawing for each:
+        // made for every stretch, on a day of many gaps they took most of a drawing's time.
+        var made: [String: (Text, GraphicsContext.ResolvedText, CGSize)] = [:]
+        func words(_ which: String, _ text: () -> Text) -> (Text, GraphicsContext.ResolvedText, CGSize) {
+            if let kept = made[which] { return kept }
+            let text = text()
+            let label = context.resolve(text)
+            let new = (text, label, label.measure(in: size))
+            made[which] = new
+            return new
+        }
         for (i, camera) in cameras.enumerated() {
-            // (A Pond's heading: its name, in the labels; nothing drawn across.)
-            if Self.heading(camera.id) != nil { continue }
+            // (A Pond's heading: its name, in the labels; nothing drawn across. Nor rows that aren't this drawing's.)
+            if Self.heading(camera.id) != nil || only.map({ !$0.contains(i) }) == true { continue }
             let lane = laneRect(i, width: size.width, at: frame)
             // (Folded away: nothing to draw.)
             if lane.height < 1 { continue }
@@ -1862,9 +2114,9 @@ struct TimelineLanes: View, @MainActor Animatable {
                     layer.clip(to: shape)
                     layer.stroke(hatch, with: .color(.indigo.opacity(selected ? 0.6 : 0.4)), lineWidth: 1.5)
                 }
-                let text = Text("\(Image(systemName: "eye.slash.fill")) Private").font(.caption2.weight(.semibold)).foregroundStyle(.indigo)
-                let label = context.resolve(text)
-                let box = label.measure(in: size)
+                let (text, label, box) = words("private") {
+                    Text("\(Image(systemName: "eye.slash.fill")) Private").font(.caption2.weight(.semibold)).foregroundStyle(.indigo)
+                }
                 if let edgeLabels {
                     if box.height < bar.height {
                         edgeLabels.list.append(EdgeLabel(text: text, plate: true, box: box, y: bar.midY,
@@ -1891,9 +2143,9 @@ struct TimelineLanes: View, @MainActor Animatable {
                 if gap.ongoing { recorded.append(shape) }
                 context.fill(shape, with: .color(.orange.opacity(selected ? 0.12 : 0.07)))
                 context.stroke(shape, with: .color(.orange.opacity(selected ? 0.75 : 0.5)), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
-                let text = Text("\(Image(systemName: gap.reason.symbol)) Not recorded").font(.caption2.weight(.semibold)).foregroundStyle(.orange)
-                let label = context.resolve(text)
-                let box = label.measure(in: size)
+                let (text, label, box) = words("not recorded " + gap.reason.symbol) {
+                    Text("\(Image(systemName: gap.reason.symbol)) Not recorded").font(.caption2.weight(.semibold)).foregroundStyle(.orange)
+                }
                 if let edgeLabels {
                     if box.height < bar.height {
                         edgeLabels.list.append(EdgeLabel(text: text, plate: false, box: box, y: bar.midY,
@@ -1983,11 +2235,8 @@ struct TimelineLanes: View, @MainActor Animatable {
 
         // Midnights, through every lane.
         for midnight in midnights(in: visible) {
-            let px = x(midnight, width: size.width, visible: visible)
-            var line = Path()
-            line.move(to: CGPoint(x: px, y: 0))
-            line.addLine(to: CGPoint(x: px, y: size.height))
-            context.stroke(line, with: .style(.primary.opacity(0.45)), lineWidth: 1.5)
+            drawMidnightLine(context, midnight, at: x(midnight, width: size.width, visible: visible), from: 0, to: size.height,
+                             visible: visible)
         }
 
         // Before the first recording there is nothing: dimmed and hatched, with the start marked.
@@ -1998,13 +2247,17 @@ struct TimelineLanes: View, @MainActor Animatable {
             let px = min(size.width, x(first, width: size.width, visible: visible))
             // Another Pond's heading row: clear, its own "Recording starts" in it, ending at its line (as the ruler's
             // does at the first section's).
-            // (Not while it's folded away: its heading alone shows, with nothing under it to mark.)
-            if let heading = section.heading, visible.contains(first), section.rows.upperBound - section.rows.lowerBound > 1 {
+            // (Not while it's folded away: its heading alone shows, with nothing under it to mark. Spread out, its lanes
+            // have their height all the same: there it shows as much as its lanes do, going into the heading with them.)
+            let mark = spread ? mark(section.pond) : 1
+            if let heading = section.heading, visible.contains(first), section.rows.upperBound - section.rows.lowerBound > 1, mark > 0 {
+                var context = context
+                context.opacity = mark
                 let text = Text("\(Image(systemName: "flag.fill")) Recording starts").font(.caption2.weight(.semibold)).foregroundStyle(.tint)
                 let label = context.resolve(text)
                 let box = label.measure(in: size)
                 let labelY = heading.upperBound - box.height / 2 - 4
-                if let edgeLabels {
+                if let edgeLabels, mark >= 1 {
                     edgeLabels.list.append(EdgeLabel(text: text, plate: false, box: box, y: labelY, rule: .beside(first)))
                 } else {
                     context.draw(label, at: CGPoint(x: Self.startLabelX(line: px, width: box.width), y: labelY))
@@ -2017,12 +2270,15 @@ struct TimelineLanes: View, @MainActor Animatable {
             }
             let area = CGRect(x: 0, y: section.rows.lowerBound, width: px, height: section.rows.upperBound - section.rows.lowerBound)
             context.fill(Path(area), with: .style(.background.opacity(0.6)))
-            // (The stripes as one pattern over the whole height, each section showing its part: they line up.)
+            // (The stripes as one pattern over every Pond's rows, each section showing its part, so they line up: drawn
+            // from where the section's rows are with every Pond shown and open, wherever they are now. They move with
+            // their rows, then, and are the same however those are next drawn.)
+            let home = Double(laneRows.homes[section.pond] ?? 0) * laneHeight
             var hatch = Path()
-            var hx = -size.height
+            var hx = -area.height - home.truncatingRemainder(dividingBy: 10)
             while hx < px {
-                hatch.move(to: CGPoint(x: hx, y: size.height))
-                hatch.addLine(to: CGPoint(x: hx + size.height, y: 0))
+                hatch.move(to: CGPoint(x: hx, y: area.maxY))
+                hatch.addLine(to: CGPoint(x: hx + area.height, y: area.minY))
                 hx += 10
             }
             var clipped = context
@@ -2059,6 +2315,26 @@ struct TimelineLanes: View, @MainActor Animatable {
             line.move(to: CGPoint(x: px, y: 0))
             line.addLine(to: CGPoint(x: px, y: size.height))
             context.stroke(line, with: .color(.red), lineWidth: 2)
+        }
+    }
+}
+
+/// Yet to hear from another Pond: a spinner (and the word, where it's given room), shown only once it's been a moment.
+/// Most answer at once, and a spinner come and gone in a blink was noise beside a name, in a row just arriving.
+struct AwaitingMark: View {
+    var worded = false
+    @State private var shown = false
+
+    var body: some View {
+        HStack(spacing: 5) {
+            ProgressView().controlSize(.mini)
+            if worded { Text("Loading\u{2026}").font(.caption).foregroundStyle(.secondary).fixedSize() }
+        }
+        .opacity(shown ? 1 : 0)
+        .task {
+            try? await Task.sleep(for: .seconds(0.4))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeIn(duration: 0.15)) { shown = true }
         }
     }
 }
@@ -2146,13 +2422,11 @@ struct PlayerLayerView: NSViewRepresentable {
 /// Show or hide each kind of event, with how many there are that day.
 struct EventFilters: View {
     @Bindable var timeline: TimelineModel
+    /// The lanes' rows' clock: when their panel, which moves this row, will have its height.
+    let rows: LaneRowsClock
 
     /// Only kinds with events that day (a filter for nothing is noise).
     var kinds: [TimelineEvent.Kind] { timeline.dayKinds }
-    /// The chips shown: the kinds, as of when the layout last settled. They change after the lanes' panel has eased
-    /// to its new height (showing other Ponds moves this row), so they fade in and out where they stay, not in a row
-    /// that's still moving (they seemed to fly in from above, and off to the left).
-    @State private var listed: [TimelineEvent.Kind]?
 
     static let animation = Animation.snappy(duration: 0.35)
 
@@ -2182,35 +2456,31 @@ struct EventFilters: View {
         }
         .padding(.horizontal, 4)
         .animation(Self.animation, value: timeline.dayEvents.count)
-        .task(id: kinds) {
-            guard listed != nil else { return listed = kinds }
-            guard listed != kinds else { return }
-            try? await Task.sleep(for: .seconds(TimelineView.resize))
-            guard !Task.isCancelled else { return }
-            withAnimation(.smooth(duration: 0.25)) { listed = kinds }
-        }
     }
 
-    // A chip coming or going fades in (or out) where it is, a little scaled, the same both ways; its neighbours slide
-    // over to make room or close the gap. (Not morphing out of their glass: several at once, switching Ponds, flew in
-    // from above and off to the left.)
+    /// The kinds' chips (`FilterChipRow`: as Events' are). They come and go once the lanes' panel has its new height
+    /// (showing other Ponds moves this row): where they stay, not in a row that's still moving (they seemed to fly in
+    /// from above, and off to the left).
     func chips(titled: Bool) -> some View {
-        GlassEffectContainer(spacing: 8) {
-            HStack(spacing: titled ? 8 : 6) {
-                ForEach(listed ?? kinds) { kind in
-                    chip(kind, titled: titled)
-                        .transition(.opacity.combined(with: .scale(scale: 0.92)))
-                }
+        let items = kinds.map { kind in
+            let on = timeline.shownKinds.contains(kind)
+            return FilterChip.Item(id: kind.id, mark: .symbol(kind.symbol), title: kind.title, titled: titled,
+                                   count: timeline.dayCounts[kind] ?? 0, on: on, lit: on, tint: kind.color,
+                                   help: on ? "Hide \(kind.title.lowercased()) events" : "Show \(kind.title.lowercased()) events")
+        }
+        return FilterChipRow(chips: items, spacing: titled ? 8 : 6, still: { await rows.still() }, merges: true) { id in
+            guard let kind = TimelineEvent.Kind(rawValue: id) else { return }
+            withAnimation(Self.animation) {
+                if timeline.shownKinds.contains(kind) { timeline.shownKinds.remove(kind) } else { timeline.shownKinds.insert(kind) }
             }
         }
-        .fixedSize()
     }
 
     /// Every kind, on or off, in one menu: where there isn't room for their chips.
     var kindsMenu: some View {
-        let shown = (listed ?? kinds).filter { timeline.shownKinds.contains($0) }.count
+        let shown = kinds.filter { timeline.shownKinds.contains($0) }.count
         return Menu {
-            ForEach(listed ?? kinds) { kind in
+            ForEach(kinds) { kind in
                 Toggle(isOn: Binding(get: { timeline.shownKinds.contains(kind) }, set: { on in
                     withAnimation(Self.animation) { if on { timeline.shownKinds.insert(kind) } else { timeline.shownKinds.remove(kind) } }
                 })) {
@@ -2220,7 +2490,7 @@ struct EventFilters: View {
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "line.3.horizontal.decrease")
-                Text(shown == (listed ?? kinds).count ? "All Kinds" : "\(shown) of \((listed ?? kinds).count) Kinds")
+                Text(shown == kinds.count ? "All Kinds" : "\(shown) of \(kinds.count) Kinds")
             }
             .font(.callout)
             .padding(.horizontal, 10)
@@ -2231,33 +2501,6 @@ struct EventFilters: View {
         .fixedSize()
         .glassEffect(.regular.interactive(), in: .capsule)
         .help("Which kinds of event show")
-    }
-
-    func chip(_ kind: TimelineEvent.Kind, titled: Bool = true) -> some View {
-        let count = timeline.dayCounts[kind] ?? 0
-        let on = timeline.shownKinds.contains(kind)
-        return Button {
-            withAnimation(Self.animation) {
-                if on { timeline.shownKinds.remove(kind) } else { timeline.shownKinds.insert(kind) }
-            }
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: kind.symbol).foregroundStyle(on ? kind.color : .secondary)
-                if titled { Text(kind.title) }
-                // A count that changes rolls to its new number, the chip's width following.
-                Text("\(count)").monospacedDigit().foregroundStyle(.secondary)
-                    .contentTransition(.numericText(value: Double(count)))
-            }
-            .font(.callout)
-            .padding(.horizontal, titled ? 10 : 8)
-            .padding(.vertical, 5)
-            .opacity(on ? 1 : 0.55)
-            // The whole chip, not just its words.
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .glassEffect(on ? .regular.tint(kind.color.opacity(0.25)).interactive() : .regular.interactive(), in: .capsule)
-        .help(on ? "Hide \(kind.title.lowercased()) events" : "Show \(kind.title.lowercased()) events")
     }
 }
 

@@ -46,11 +46,37 @@ enum Snapshots {
         // The timed checks: not napped (macOS slows an app whose window is hidden, its timers and the main queue
         // late; a check run behind other windows then timed its own naps, stalls of up to half a second with
         // nothing going on).
-        let timing = wants("panels", "transitions", "live", "timeline", "timeline-loop")
+        let timing = wants("panels", "transitions", "live", "timeline", "timeline-loop", "tlponds", "evchips", "tlback", "tldays")
             ? ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical, .idleDisplaySleepDisabled],
                                                     reason: "Timing the Events view's transitions")
             : nil
         defer { if let timing { ProcessInfo.processInfo.endActivity(timing) } }
+        /// Changes made one after another, for watching (recorded) and timing: each written with when it was made (ms,
+        /// on the clock a recording's frames are timed by) and the main thread's late answers in the 0.8 s after (or
+        /// `over` so long: each over 8 ms, with how long after the change).
+        @MainActor final class Changes {
+            var report: String
+
+            init(_ title: String) { report = title + "\n" }
+
+            func change(_ name: String, then: Double = 1.6, over: Double = 0.8, _ action: () async -> Void) async {
+                let at = CACurrentMediaTime()
+                FrameTiming.shared.begin()
+                await action()
+                try? await Task.sleep(for: .seconds(over))
+                let lates = FrameTiming.shared.end()
+                // (Each answer is asked 4 ms after the last came: when each was asked, from how late those before were.)
+                var asked = 0.0, stalls: [String] = []
+                for late in lates {
+                    if late > 0.008 { stalls.append(String(format: "%.0f ms at %.0f", late * 1000, asked * 1000)) }
+                    asked += 0.004 + late
+                }
+                report += String(format: "%@ @%.0f: slowest %.0f ms, over 16 ms: %d (%d answers)%@\n", name, at * 1000,
+                                 (lates.max() ?? 0) * 1000, lates.count { $0 > 0.016 }, lates.count,
+                                 stalls.isEmpty ? "" : "; " + stalls.joined(separator: ", "))
+                try? await Task.sleep(for: .seconds(max(0, then - over)))
+            }
+        }
         // Live's moves, timed (as `panels`: while things move, the half second after each, and after): cameras added
         // and taken off (one at a time; and two in quick succession, calmly), every camera at once, one grown to fill
         // the stage, one camera for another, one not on the stage arriving as the rest recede, the rail, the dock.
@@ -249,22 +275,205 @@ enum Snapshots {
             try? "done".write(toFile: "\(dir)/tlflicker.txt", atomically: true, encoding: .utf8)
             try? await Task.sleep(for: .seconds(6))
         }
-        // The Timeline with several Ponds: this one alone and all again, then the other Pond's lanes folded and opened
-        // (2 s apart), for watching (recorded) how the lanes move.
-        if wants("tlponds") {
+        // The Timeline with several Ponds, timed (as `timeline`) and for watching (recorded): the other Pond's lanes folded
+        // and opened, this Pond alone, all of them, the other alone, each to each; then changes made over ones still
+        // moving, and a folded Pond hidden and shown. Written to tlponds.txt: each change with when it was made (ms, on
+        // the clock a recording's frames are timed by), and the main thread's late answers in the 0.8 s after (each
+        // over 8 ms, with how long after the change). POND_TIMELINE_ZOOM (day, 6h, hour, quarter) chooses how much of
+        // the day shows: at an hour or less, on today, the lanes are drawn with the clock.
+        if wants("tlponds"), let window = mainWindow(), let screen = window.screen ?? NSScreen.main {
             model.mode = .timeline
-            try? await Task.sleep(for: .seconds(5))
+            let visible = screen.visibleFrame
+            window.setFrame(NSRect(x: visible.minX + 40, y: visible.maxY - 40 - 780, width: 1240, height: 780), display: true)
+            let timeline = model.timeline
+            let zoomWas = timeline.zoom
+            let zooms: [String: TimelineModel.Zoom] = ["day": .day, "6h": .sixHours, "hour": .hour, "quarter": .quarter]
+            let zoom = ProcessInfo.processInfo.environment["POND_TIMELINE_ZOOM"].flatMap { zooms[$0] } ?? .day
             let other = model.remotePonds.first?.id ?? ""
-            for step in 0 ..< 4 {
-                switch step {
-                case 0: model.shownPonds = .this
-                case 1: model.shownPonds = .all
-                case 2: AppDefaults.store.set(other, forKey: "timelineFoldedPonds")
-                default: AppDefaults.store.set("", forKey: "timelineFoldedPonds")
-                }
-                try? await Task.sleep(for: .seconds(2))
+            func fold(_ folded: Bool) { AppDefaults.store.set(folded ? other : "", forKey: "timelineFoldedPonds") }
+            model.shownPonds = .all
+            fold(false)
+            try? await Task.sleep(for: .seconds(5))
+            timeline.zoom = zoom
+            try? await Task.sleep(for: .seconds(2))
+            let log = Changes("Timeline's Ponds, \(zoom.title), \(model.liveCameras.count) cameras")
+            func change(_ name: String, _ action: () async -> Void) async { await log.change(name, action) }
+            func soon(_ action: () -> Void) async {
+                try? await Task.sleep(for: .seconds(0.15))
+                action()
             }
-            try? "done".write(toFile: "\(dir)/tlponds.txt", atomically: true, encoding: .utf8)
+            await change("fold") { fold(true) }
+            await change("unfold") { fold(false) }
+            await change("all to this") { model.shownPonds = .this }
+            await change("this to all") { model.shownPonds = .all }
+            await change("all to other") { model.shownPonds = .pond(other) }
+            await change("other to all") { model.shownPonds = .all }
+            await change("all to this (2)") { model.shownPonds = .this }
+            await change("this to other") { model.shownPonds = .pond(other) }
+            await change("other to this") { model.shownPonds = .this }
+            await change("this to all (2)") { model.shownPonds = .all }
+            await change("fold, opened 0.15 s on") {
+                fold(true)
+                await soon { fold(false) }
+            }
+            await change("this, all 0.15 s on") {
+                model.shownPonds = .this
+                await soon { model.shownPonds = .all }
+            }
+            await change("other, this 0.15 s on") {
+                model.shownPonds = .pond(other)
+                await soon { model.shownPonds = .this }
+            }
+            await change("other, all 0.15 s on") {
+                model.shownPonds = .pond(other)
+                await soon { model.shownPonds = .all }
+            }
+            await change("fold (2)") { fold(true) }
+            await change("folded, all to this") { model.shownPonds = .this }
+            await change("folded, this to all") { model.shownPonds = .all }
+            await change("folded, all to other") { model.shownPonds = .pond(other) }
+            await change("folded, other to all") { model.shownPonds = .all }
+            await change("unfold (2)") { fold(false) }
+            timeline.zoom = zoomWas
+            try? log.report.write(toFile: "\(dir)/tlponds.txt", atomically: true, encoding: .utf8)
+        }
+        // "Back to the playhead" (the button over the lanes once the playhead's panned out of view), live and
+        // paused, near and far, from either side: watched for the playhead's line and knob keeping with the lanes and
+        // ruler as they glide back. Changes written to tlback.txt.
+        if wants("tlback"), let window = mainWindow(), let screen = window.screen ?? NSScreen.main {
+            model.mode = .timeline
+            let visible = screen.visibleFrame
+            window.setFrame(NSRect(x: visible.minX + 40, y: visible.maxY - 40 - 780, width: 1240, height: 780), display: true)
+            let timeline = model.timeline
+            let zoomWas = timeline.zoom
+            try? await Task.sleep(for: .seconds(5))
+            let log = Changes("Back to the playhead, \(model.liveCameras.count) cameras")
+            for zoom in [TimelineModel.Zoom.day, .hour] {
+                timeline.zoom = zoom
+                try? await Task.sleep(for: .seconds(1.5))
+                for live in [true, false] {
+                    if live { timeline.goLive() } else { timeline.pause() }
+                    try? await Task.sleep(for: .seconds(1))
+                    for (name, views) in [("near", -0.7), ("far", -8.0), ("ahead", 0.7)] {
+                        // (Ahead of the playhead only while it's not live: live, there's nothing later to pan to.)
+                        if live && views > 0 { continue }
+                        timeline.pan(by: zoom.rawValue * views)
+                        try? await Task.sleep(for: .seconds(1))
+                        await log.change("\(zoom.title) \(live ? "live" : "paused") \(name)") {
+                            withAnimation(.snappy(duration: 0.35)) { timeline.followPlayhead() }
+                        }
+                    }
+                }
+            }
+            timeline.zoom = zoomWas
+            try? log.report.write(toFile: "\(dir)/tlback.txt", atomically: true, encoding: .utf8)
+        }
+        // The Timeline on the day another Pond began recording, for watching (recorded) its heading's "Recording starts"
+        // go and come with its lanes: folded away and opened, the Pond hidden and shown. Written to tlstart.txt: when it
+        // began, and each change with when it was made (ms, as `tlponds`).
+        if wants("tlstart"), let window = mainWindow(), let screen = window.screen ?? NSScreen.main {
+            model.mode = .timeline
+            let visible = screen.visibleFrame
+            window.setFrame(NSRect(x: visible.minX + 40, y: visible.maxY - 40 - 780, width: 1240, height: 780), display: true)
+            let timeline = model.timeline
+            let other = model.remotePonds.first?.id ?? ""
+            func fold(_ folded: Bool) { AppDefaults.store.set(folded ? other : "", forKey: "timelineFoldedPonds") }
+            model.shownPonds = .all
+            fold(false)
+            try? await Task.sleep(for: .seconds(5))
+            var report = "no start known for another Pond\n"
+            if let began = timeline.cameraStarts.filter({ AppModel.pond(of: $0.key) == other }).values.min() {
+                let day = timeline.day, zoom = timeline.zoom
+                await timeline.show(day: Calendar.current.startOfDay(for: began))
+                timeline.zoom = .day
+                try? await Task.sleep(for: .seconds(2))
+                let log = Changes("Another Pond's recording starts \(began.formatted(.iso8601))")
+                await log.change("fold") { fold(true) }
+                await log.change("unfold") { fold(false) }
+                await log.change("all to this") { model.shownPonds = .this }
+                await log.change("this to all") { model.shownPonds = .all }
+                report = log.report
+                timeline.zoom = zoom
+                await timeline.show(day: day)
+            }
+            try? report.write(toFile: "\(dir)/tlstart.txt", atomically: true, encoding: .utf8)
+        }
+        // The Timeline's days, for watching (recorded) and timing: back a day and forward, two days back, back twice in
+        // quick succession, and to today, at a day's zoom; then at an hour's, paused and playing; then from live, and
+        // live again from the day before. Written to tldays.txt as `tlponds` writes its changes (each timed for two
+        // seconds: a day shown from what was read already is read again a second after).
+        if wants("tldays"), let window = mainWindow(), let screen = window.screen ?? NSScreen.main {
+            model.mode = .timeline
+            let visible = screen.visibleFrame
+            window.setFrame(NSRect(x: visible.minX + 40, y: visible.maxY - 40 - 780, width: 1240, height: 780), display: true)
+            let timeline = model.timeline
+            let zoomWas = timeline.zoom
+            model.shownPonds = .all
+            try? await Task.sleep(for: .seconds(5))
+            timeline.zoom = .day
+            try? await Task.sleep(for: .seconds(2))
+            let log = Changes("Timeline's days")
+            func to(_ name: String, _ go: () async -> Void) async { await log.change(name, then: 2.4, over: 2.2, go) }
+            func day(_ name: String, _ days: Int) async {
+                await to(name) { await timeline.show(day: timeline.day.addingTimeInterval(Double(days) * 86400)) }
+            }
+            await day("back a day", -1)
+            await day("forward a day", 1)
+            await day("two days back", -2)
+            await to("back twice, quickly") {
+                Task { await timeline.show(day: timeline.day.addingTimeInterval(-86400)) }
+                try? await Task.sleep(for: .milliseconds(70))
+                await timeline.show(day: timeline.day.addingTimeInterval(-86400))
+            }
+            await to("today") { await timeline.show(day: Date()) }
+            timeline.zoom = .hour
+            try? await Task.sleep(for: .seconds(2))
+            await day("back a day, 1 h", -1)
+            timeline.play()
+            try? await Task.sleep(for: .seconds(1.5))
+            await to("today, 1 h, playing") { await timeline.show(day: Date()) }
+            timeline.goLive()
+            try? await Task.sleep(for: .seconds(2))
+            await day("back a day, from live", -1)
+            await to("live from yesterday") { timeline.goLive() }
+            timeline.zoom = zoomWas
+            try? log.report.write(toFile: "\(dir)/tldays.txt", atomically: true, encoding: .utf8)
+        }
+        // The Events page's chips, for watching (recorded) and timing: one camera's events alone and every camera's (a
+        // kind's chip goes and comes), other Ponds shown and not, then what's new counted to 9, 10, 11, 10, 9 and none
+        // (the New chip's count rolling to two digits, the chips after it following; and back down each time, a moment
+        // later, as the grid shows them and they're seen). Written to evchips.txt as `tlponds` writes its changes.
+        // Leaves every event seen.
+        if wants("evchips"), let window = mainWindow(), let screen = window.screen ?? NSScreen.main {
+            model.mode = .events
+            let visible = screen.visibleFrame
+            window.setFrame(NSRect(x: visible.minX + 40, y: visible.maxY - 40 - 780, width: 1240, height: 780), display: true)
+            model.shownPonds = .this
+            model.eventsState.camera = nil
+            try? await Task.sleep(for: .seconds(6))
+            let log = Changes("Events' chips")
+            for camera in (model.config?.cameras ?? []).prefix(3) {
+                await log.change("\(camera.name) alone") { model.eventsState.camera = camera.id }
+                await log.change("every camera after \(camera.name)") { model.eventsState.camera = nil }
+            }
+            let other = model.remotePonds.first?.id ?? ""
+            await log.change("this to all") { model.shownPonds = .all }
+            await log.change("all to other") { model.shownPonds = .pond(other) }
+            await log.change("other to this") { model.shownPonds = .this }
+            // What's new: all seen up to the one before the nth newest. (Once this Mac's events alone have been read
+            // again.)
+            try? await Task.sleep(for: .seconds(1.5))
+            if let source = EventSource(config: model.config) {
+                let recent = await Task.detached {
+                    source.events(from: Date().addingTimeInterval(-3 * 86400), to: Date().addingTimeInterval(60))
+                }.value.filter { $0.kind != .privacy && $0.quieted == nil }.sorted { $0.start > $1.start }
+                for new in [9, 10, 11, 10, 9] where recent.count > new {
+                    await log.change("\(new) new", then: 1.2) { model.seenEvents.sawAll(at: recent[new].start) }
+                }
+                await log.change("none new", then: 1.2) { model.seenEvents.sawAll() }
+            }
+            model.shownPonds = .all
+            try? log.report.write(toFile: "\(dir)/evchips.txt", atomically: true, encoding: .utf8)
         }
         // Live's tiles found under the pointer as hover finds them (the frontmost view at each tile's middle is it), for
         // checking hover isn't lost to what's around them nor taken through what's over them.

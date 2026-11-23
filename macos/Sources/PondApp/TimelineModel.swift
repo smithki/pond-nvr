@@ -92,12 +92,26 @@ final class TimelineModel {
             case (nil, nil): false
             default: true
             }
-            if far { jumps += 1 }
+            // (Not on its way to another day: the lanes are out of sight till it's there, `changingDay`.)
+            if far, !changingDay { jumps += 1 }
         }
     }
-    /// Counts the playhead's moves to somewhere out of view (another day, live from long ago, an event far
-    /// off): the lanes cross-fade to those instead of gliding the whole way.
+    /// Counts the playhead's moves to somewhere out of view (live from long ago, an event far off): the lanes
+    /// cross-fade to those instead of gliding the whole way.
     private(set) var jumps = 0
+    /// On its way to another day (`show(day:)`): the lanes fade out as they are and stay out, and fade in again at that
+    /// day once it's read and the playhead's where it's shown from, so nothing on the way there is seen (the day whole
+    /// and no playhead, as it was while it was read). What's counted of the day (`dayCounts`) waits too.
+    private(set) var changingDay = false
+    /// The day's changes asked for (one asked for while another's under way takes over from it), and when the lanes
+    /// began to go for the one under way.
+    @ObservationIgnored private var dayChanges = 0
+    @ObservationIgnored private var dayLeft = ContinuousClock.now
+    /// The longest the lanes are kept out while a day's read (another Pond slow to answer): back by then, with what
+    /// there is.
+    static let dayHeld = 0.5
+    /// A day shown from what was read already is read again this long after: once it's back, and its filters still.
+    static let dayReadAgain = 1.2
     private(set) var playing = false
     /// Sound off, for recordings and live alike; off at first, as in the live view, and remembered.
     var muted = AppDefaults.store.object(forKey: "timelineMuted") as? Bool ?? true {
@@ -281,6 +295,7 @@ final class TimelineModel {
     }
 
     private func deriveDay() {
+        guard !changingDay else { return }
         let (start, end) = (day, dayEnd)
         dayEvents = events.filter { $0.start >= start && $0.start < end }
         dayCounts = dayEvents.reduce(into: [:]) { $0[$1.kind, default: 0] += 1 }
@@ -532,9 +547,19 @@ final class TimelineModel {
         if let target { await play(target) }
     }
 
-    func show(day newDay: Date) async {
+    /// Another day: its last recorded moment, paused; or where `go` takes it (an event of that day's, live). The lanes
+    /// are out of sight till it's there (`changingDay`), and for as long as they take to fade out (`fades`: not as the
+    /// view opens, when nothing fades). Asked for on the way to a day, it takes over from that, the same day or not.
+    func show(day newDay: Date, fades: Bool = true, go: (@MainActor () async -> Void)? = nil) async {
         let start = Calendar.current.startOfDay(for: newDay)
-        guard start != day else { return }
+        guard start != day || changingDay else {
+            await go?()
+            return
+        }
+        dayChanges += 1
+        let mine = dayChanges
+        if !changingDay { dayLeft = .now }
+        changingDay = true
         leaveLive()
         pause()
         day = start
@@ -542,8 +567,32 @@ final class TimelineModel {
         playhead = nil
         window = nil
         clearQueue()
-        await load(base: base, cameras: cameras)
-        await showLatest()
+        // (Not out for ever, another Pond slow to answer: back with what there is, the rest as it comes.)
+        Task {
+            try? await Task.sleep(until: dayLeft + .seconds(Self.dayHeld))
+            if mine == dayChanges { endDayChange() }
+        }
+        // A day gone by, read already (a day or two back, as a rule), is shown from that, and read again after; any
+        // other is read first.
+        let read = !isToday && loaded.map { $0.lowerBound <= day && dayEnd <= $0.upperBound } == true
+        if !read { await load(base: base, cameras: cameras) }
+        guard mine == dayChanges else { return }
+        if let go { await go() } else { await showLatest() }
+        // (Not back before they're gone.)
+        if fades { try? await Task.sleep(until: dayLeft + .seconds(LaneMoves.fadeOut)) }
+        guard mine == dayChanges else { return }
+        endDayChange()
+        guard read else { return }
+        Task {
+            try? await Task.sleep(for: .seconds(Self.dayReadAgain))
+            if mine == dayChanges { await load(base: base, cameras: cameras) }
+        }
+    }
+
+    private func endDayChange() {
+        guard changingDay else { return }
+        changingDay = false
+        deriveDay()
     }
 
     /// Shows the last recorded moment of the day in view (today: about a minute ago), paused.
@@ -557,9 +606,18 @@ final class TimelineModel {
 
     // MARK: - Live
 
-    /// The selected camera live, the playhead at the present (today, followed as the clock runs).
+    /// The selected camera live, the playhead at the present (today, followed as the clock runs). From another day
+    /// (or on the way to one) it's a day's change as any other: the lanes out till it's there (`show(day:)`).
     func goLive() {
         guard camera != nil else { return }
+        guard isToday, !changingDay else {
+            Task { await show(day: Date()) { self.showLive() } }
+            return
+        }
+        showLive()
+    }
+
+    private func showLive() {
         remoteClip = nil
         pause()
         generation += 1
