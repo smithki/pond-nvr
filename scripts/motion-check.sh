@@ -12,6 +12,7 @@
 #   --out       where the pictures, the sheet and the step's reports go (default dist/checks/STEP)
 #   --env       more for the app's environment (POND_TIMELINE_LOOP=seek, say); repeatable
 #
+# For every frame (up to 60 a second) instead: scripts/motion-capture.sh, then scripts/frame-sheet.sh.
 # The first launch after a build runs slower: judge timings from a later one (scripts/timing-compare.sh does).
 set -eu
 cd "$(dirname "$0")/.."
