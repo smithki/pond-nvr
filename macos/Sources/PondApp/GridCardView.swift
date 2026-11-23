@@ -195,7 +195,10 @@ final class GridCardView: NSView {
         info.stringValue = "\(face.camera) \u{00B7} \(when) \u{00B7} \(event.quieted?.words ?? EventCallout.length(event.seconds))"
         let infoLine = ceil(Self.lineHeight(info.font!))
         info.frame = CGRect(x: textX, y: top + ceil(line * 2) + 3, width: max(0, textW - 16), height: infoLine)
-        dot.frame = CGRect(x: textX + textW - 2 - 8, y: info.frame.midY - 4, width: 8, height: 8)
+        // (Its size and place, not its frame: seen, it's scaled down, and a frame set through the scale made it
+        // two and a half times too big, a rounded square once it was new again.)
+        dot.bounds = CGRect(x: 0, y: 0, width: 8, height: 8)
+        dot.position = CGPoint(x: textX + textW - 2 - 4, y: info.frame.midY)
         CATransaction.commit()
         box.isHidden = event.box == nil
         colour()
